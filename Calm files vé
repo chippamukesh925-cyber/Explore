@@ -1,0 +1,348 @@
+name: Calm Files v2
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.9'
+      - name: Create project
+        run: |
+          set -e
+          mkdir -p p/app
+          cat > p/app/build.gradle <<'EOF_CALM'
+          plugins { id 'com.android.application'; id 'org.jetbrains.kotlin.android' }
+          android {
+              namespace 'com.calm.files'
+              compileSdk 35
+              defaultConfig { applicationId 'com.calm.files'; minSdk 24; targetSdk 34; versionCode 1; versionName '1.0' }
+              compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = '17' }
+          }
+          EOF_CALM
+          mkdir -p p/app/src/main
+          cat > p/app/src/main/AndroidManifest.xml <<'EOF_CALM'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"/>
+            <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"/>
+            <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>
+            <uses-feature android:name="android.software.leanback" android:required="false"/>
+            <uses-feature android:name="android.hardware.touchscreen" android:required="false"/>
+            <application android:label="Calm Files" android:icon="@drawable/icon" android:banner="@drawable/icon"
+                android:requestLegacyExternalStorage="true" android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true"
+                  android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                  <category android:name="android.intent.category.LEANBACK_LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF_CALM
+          mkdir -p p/app/src/main/java/com/calm/files
+          cat > p/app/src/main/java/com/calm/files/MainActivity.kt <<'EOF_CALM'
+          package com.calm.files
+
+          import android.Manifest
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.content.res.Configuration
+          import android.graphics.Color
+          import android.graphics.drawable.GradientDrawable
+          import android.graphics.drawable.StateListDrawable
+          import android.net.Uri
+          import android.os.*
+          import android.os.storage.StorageManager
+          import android.provider.Settings
+          import android.view.*
+          import android.widget.*
+          import java.io.*
+
+          class MainActivity : Activity() {
+              private lateinit var panes: List<Pane>
+              private lateinit var active: Pane
+              private lateinit var status: TextView
+              private lateinit var bar: ProgressBar
+              private lateinit var cancel: Button
+              @Volatile private var stop = false
+              private var busy = false
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+              private fun box(color: String, line: String? = null) = GradientDrawable().apply {
+                  setColor(Color.parseColor(color)); cornerRadius = dp(14).toFloat()
+                  if (line != null) setStroke(dp(2), Color.parseColor(line))
+              }
+              private fun states() = StateListDrawable().apply {
+                  addState(intArrayOf(android.R.attr.state_focused), box("#0A84FF"))
+                  addState(intArrayOf(android.R.attr.state_pressed), box("#0A84FF"))
+                  addState(intArrayOf(), box("#2C2C2E"))
+              }
+              private fun button(t: String, run: () -> Unit) = Button(this).apply {
+                  text = t; isAllCaps = false; setTextColor(Color.WHITE); background = states()
+                  setPadding(dp(16), 0, dp(16), 0); setOnClickListener { run() }
+                  layoutParams = LinearLayout.LayoutParams(-2, dp(44)).apply { marginEnd = dp(8) }
+              }
+
+              inner class Pane {
+                  var dir: File? = null   // null = list of drives
+                  var items = listOf<Pair<File, String>>()
+                  val picked = LinkedHashSet<File>()
+                  val title = TextView(this@MainActivity).apply { setTextColor(Color.LTGRAY); maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.START }
+                  val list = ListView(this@MainActivity)
+                  val adapter = object : BaseAdapter() {
+                      override fun getCount() = items.size
+                      override fun getItem(i: Int) = items[i]
+                      override fun getItemId(i: Int) = i.toLong()
+                      override fun getView(i: Int, v: View?, p: ViewGroup): View {
+                          val t = v as? TextView ?: TextView(this@MainActivity).apply { textSize = 16f; setTextColor(Color.WHITE); setPadding(dp(12), dp(10), dp(12), dp(10)) }
+                          val (f, label) = items[i]
+                          t.text = (if (f in picked) "✅  " else if (f.isDirectory) "📁  " else "📄  ") + label
+                          return t
+                      }
+                  }
+                  val view = LinearLayout(this@MainActivity).apply {
+                      orientation = LinearLayout.VERTICAL; setPadding(dp(10), dp(10), dp(10), dp(10))
+                      addView(title); addView(list, -1, -1)
+                  }
+                  init {
+                      list.adapter = adapter
+                      list.selector = box("#550A84FF")
+                      list.setOnFocusChangeListener { _, has -> if (has) activate(this) }
+                      list.setOnItemClickListener { _, _, i, _ ->
+                          activate(this)
+                          val f = items[i].first
+                          if (f.isDirectory) open(f) else toggle(f)
+                      }
+                      list.setOnItemLongClickListener { _, _, i, _ -> activate(this); if (dir != null) toggle(items[i].first); true }
+                  }
+                  fun toggle(f: File) { if (!picked.remove(f)) picked.add(f); adapter.notifyDataSetChanged() }
+                  fun open(f: File?) { dir = f; picked.clear(); load(); list.setSelection(0) }
+                  fun load() {
+                      val d = dir
+                      items = if (d == null) drives() else (d.listFiles() ?: emptyArray())
+                          .sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() }))
+                          .map { it to if (it.isDirectory) it.name else "${it.name}   ·   ${size(it.length())}" }
+                      picked.retainAll(items.map { it.first }.toSet())
+                      title.text = d?.path ?: "Drives"
+                      adapter.notifyDataSetChanged()
+                  }
+                  fun up() { val d = dir ?: return; open(if (drives().any { it.first == d }) null else d.parentFile) }
+              }
+
+              private fun drives(): List<Pair<File, String>> {
+                  val sm = getSystemService(StorageManager::class.java)
+                  val roots: List<File> = if (Build.VERSION.SDK_INT >= 30) sm.storageVolumes.mapNotNull { it.directory }
+                      else getExternalFilesDirs(null).filterNotNull().map { File(it.path.substringBefore("/Android/")) }
+                  // some TV boxes mount USB drives without listing them as volumes
+                  val extra = File("/storage").listFiles()?.filter { it.name != "emulated" && it.name != "self" && it.canRead() } ?: emptyList()
+                  return (roots + extra).distinctBy { it.path }.map {
+                      val name = if (it.path.contains("emulated")) "Internal storage" else "USB / HDD (${it.name})"
+                      it to "$name   ·   ${size(it.usableSpace)} free"
+                  }
+              }
+
+              private fun size(b: Long) = android.text.format.Formatter.formatFileSize(this, b)
+              private fun activate(p: Pane) {
+                  active = p
+                  panes.forEach { it.view.background = box("#1C1C1E", if (it === p) "#0A84FF" else null) }
+              }
+              private fun refresh() = panes.forEach { it.load() }
+              private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  panes = listOf(Pane(), Pane())
+                  val tools = LinearLayout(this).apply {
+                      addView(button("⬆ Up") { active.up() })
+                      addView(button("Copy ➜") { transfer(false) })
+                      addView(button("Move ➜") { transfer(true) })
+                      addView(button("Delete") { delete() })
+                      addView(button("New folder") { newFolder() })
+                      addView(button("Select all") { if (active.dir != null) { active.picked.addAll(active.items.map { it.first }); active.adapter.notifyDataSetChanged() } })
+                      addView(button("Refresh") { refresh() })
+                  }
+                  status = TextView(this).apply { setTextColor(Color.WHITE); text = "OK = open or select  •  Hold OK = select folder" }
+                  bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 1000 }
+                  cancel = button("Cancel") { stop = true }.apply { visibility = View.GONE }
+                  val body = LinearLayout(this)
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.BLACK); fitsSystemWindows = true
+                      setPadding(dp(20), dp(16), dp(20), dp(16))
+                      addView(HorizontalScrollView(this@MainActivity).apply { addView(tools) })
+                      addView(body, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dp(10); bottomMargin = dp(8) })
+                      addView(status); addView(bar, -1, -2); addView(cancel)
+                  }
+                  setContentView(root)
+                  layout(body, resources.configuration)
+                  this.body = body
+                  activate(panes[0])
+                  askAccess()
+              }
+
+              private var body: LinearLayout? = null
+              private fun layout(body: LinearLayout, c: Configuration) {
+                  val wide = c.orientation == Configuration.ORIENTATION_LANDSCAPE
+                  body.orientation = if (wide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+                  body.removeAllViews()
+                  panes.forEach { body.addView(it.view, LinearLayout.LayoutParams(if (wide) 0 else -1, if (wide) -1 else 0, 1f).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) }) }
+              }
+              override fun onConfigurationChanged(c: Configuration) { super.onConfigurationChanged(c); body?.let { layout(it, c) } }
+
+              private fun askAccess() {
+                  if (Build.VERSION.SDK_INT >= 30) {
+                      if (Environment.isExternalStorageManager()) return
+                      try { startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName"))) }
+                      catch (e: Exception) {
+                          try { startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)) }
+                          catch (e2: Exception) { toast("Allow all files access using ADB") }
+                      }
+                  } else if (checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED)
+                      requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 1)
+              }
+              override fun onResume() { super.onResume(); if (!busy) refresh() }
+              override fun onBackPressed() {
+                  if (active.dir != null) active.up() else if (busy) toast("Transfer running. Cancel it first.") else super.onBackPressed()
+              }
+
+              private fun unique(dir: File, name: String): File {
+                  var f = File(dir, name); var n = 1
+                  val dot = name.lastIndexOf('.').let { if (it > 0) it else name.length }
+                  while (f.exists()) f = File(dir, "${name.substring(0, dot)} (${n++})${name.substring(dot)}")
+                  return f
+              }
+
+              private fun transfer(move: Boolean) {
+                  if (busy) return
+                  val from = active
+                  val to = panes.first { it !== from }.dir
+                  val src = from.picked.toList()
+                  if (src.isEmpty() || to == null) return toast("Select files on one side and open a folder on the other side")
+                  val dest = to.canonicalPath + "/"
+                  if (src.any { dest.startsWith(it.canonicalPath + "/") }) return toast("Cannot copy a folder into itself")
+                  busy = true; stop = false; cancel.visibility = View.VISIBLE
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  Thread {
+                      var done = 0L; var last = 0L
+                      val result = try {
+                          val total = src.sumOf { s -> s.walk().filter { it.isFile }.sumOf { it.length() } }
+                          if (total > to.usableSpace) throw IOException("Not enough free space")
+                          val buf = ByteArray(4 * 1024 * 1024)
+                          val start = SystemClock.elapsedRealtime()
+                          fun copy(s: File, t: File) {
+                              if (stop) throw IOException("Cancelled")
+                              if (s.isDirectory) {
+                                  if (!t.mkdirs()) throw IOException("Cannot create ${t.name}")
+                                  (s.listFiles() ?: throw IOException("Cannot read ${s.name}")).forEach { copy(it, File(t, it.name)) }
+                                  return
+                              }
+                              var ok = false
+                              try {
+                                  FileInputStream(s).use { input -> FileOutputStream(t).use { out ->
+                                      while (true) {
+                                          if (stop) throw IOException("Cancelled")
+                                          val n = input.read(buf); if (n < 0) break
+                                          out.write(buf, 0, n); done += n
+                                          val now = SystemClock.elapsedRealtime()
+                                          if (now - last > 500) {
+                                              last = now
+                                              val speed = done / 1048576.0 / (maxOf(1L, now - start) / 1000.0)
+                                              val p = (done * 1000 / maxOf(1L, total)).toInt()
+                                              val msg = s.name + "  •  " + "%.1f MB/s".format(speed) + "  •  " + size(done) + " of " + size(total)
+                                              runOnUiThread { bar.progress = p; status.text = msg }
+                                          }
+                                      }
+                                      out.fd.sync()
+                                  } }
+                                  ok = true
+                              } finally { if (!ok) t.delete() }
+                          }
+                          src.filterNot { move && it.parentFile == to }.forEach { s ->
+                              val t = unique(to, s.name)
+                              if (!(move && s.renameTo(t))) {
+                                  copy(s, t)
+                                  if (move && !s.deleteRecursively()) throw IOException("Copied, but could not remove ${s.name}")
+                              }
+                          }
+                          val secs = maxOf(1L, SystemClock.elapsedRealtime() - start) / 1000.0
+                          "Done  •  ${size(done)}  •  average %.1f MB/s".format(done / 1048576.0 / secs)
+                      } catch (e: Exception) { "Stopped: ${e.message}" }
+                      runOnUiThread {
+                          busy = false; cancel.visibility = View.GONE; bar.progress = 0; status.text = result
+                          window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                          from.picked.clear(); refresh()
+                      }
+                  }.start()
+              }
+
+              private fun delete() {
+                  val p = active; val src = p.picked.toList()
+                  if (busy || src.isEmpty()) return
+                  AlertDialog.Builder(this).setTitle("Delete ${src.size} item(s) forever?")
+                      .setMessage(src.joinToString("\n") { it.name })
+                      .setNegativeButton("Keep", null)
+                      .setPositiveButton("Delete") { _, _ ->
+                          busy = true; status.text = "Deleting…"
+                          Thread {
+                              val ok = src.map { it.deleteRecursively() }.all { it }
+                              runOnUiThread { busy = false; status.text = if (ok) "Deleted" else "Some items could not be deleted"; p.picked.clear(); refresh() }
+                          }.start()
+                      }.show()
+              }
+
+              private fun newFolder() {
+                  val d = active.dir ?: return
+                  val input = EditText(this).apply { setSingleLine() }
+                  AlertDialog.Builder(this).setTitle("New folder").setView(input)
+                      .setNegativeButton("Cancel", null)
+                      .setPositiveButton("Create") { _, _ ->
+                          val name = input.text.toString().trim()
+                          if (name.isEmpty() || name.contains('/') || !File(d, name).mkdir()) toast("Could not create folder")
+                          refresh()
+                      }.show()
+              }
+          }
+          EOF_CALM
+          mkdir -p p/app/src/main/res/drawable
+          cat > p/app/src/main/res/drawable/icon.xml <<'EOF_CALM'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android">
+            <gradient android:startColor="#0A84FF" android:endColor="#5E5CE6" android:angle="315"/>
+            <corners android:radius="12dp"/>
+            <size android:width="160dp" android:height="90dp"/>
+          </shape>
+          EOF_CALM
+          mkdir -p p/.
+          cat > p/build.gradle <<'EOF_CALM'
+          plugins {
+              id 'com.android.application' version '8.7.3' apply false
+              id 'org.jetbrains.kotlin.android' version '2.0.21' apply false
+          }
+          EOF_CALM
+          mkdir -p p/.
+          cat > p/settings.gradle <<'EOF_CALM'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "CalmFiles"
+          include ':app'
+          EOF_CALM
+      - name: Build
+        shell: bash
+        run: |
+          if gradle -p p assembleDebug --stacktrace 2>&1 | tee log.txt; then exit 0; fi
+          { grep -E '^e: |error:' log.txt; grep -A6 'What went wrong' log.txt; } | head -n 9 | while IFS= read -r line; do
+            if [ -n "$line" ]; then echo "::error::$line"; fi
+          done
+          exit 1
+      - uses: actions/upload-artifact@v6
+        with:
+          name: CalmFiles-apk
+          path: p/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
